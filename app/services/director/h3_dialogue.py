@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from typing import Any, Iterable, Mapping, MutableMapping, Sequence
 
 from services.dialogue_timing import (
@@ -649,20 +650,58 @@ def _strip_dialogue_for_driving_audio(prompt: str) -> str:
     return _normalized_space(" ".join(pieces))
 
 
+_PORTUGUESE_LANGUAGE_MARKER_RE = re.compile(r"[ãõ]")
+_PORTUGUESE_LANGUAGE_WORDS_RE = re.compile(
+    r"(?i:\b(?:nao|voce|voces|seu|sua|seus|suas|isso|isto|muito|obrigad\w+|"
+    r"entao|agora|verdade|corac\w+|ilus\w+|razao|saudade|estou|estava|"
+    r"ficou|veio|tempestade|chuva)\b)"
+)
+_SPANISH_LANGUAGE_MARKER_RE = re.compile(r"[ñ¡¿]")
+_GERMAN_LANGUAGE_MARKER_RE = re.compile(r"ß")
+
+
+def _infer_dialogue_language(text: str) -> str:
+    """Best-effort language guess for a line whose beat carried no language.
+
+    H3 pronounces the words with the tagged language's phonemes, so silently
+    defaulting a Portuguese line to ``English`` makes the character speak a
+    fake mixed language. Only strong, language-unique signals are used here:
+    the Portuguese tildes first, then accent-folded function words (so
+    ``você`` matches ``voce``). When nothing matches, the caller keeps the
+    historical English default.
+    """
+    if _PORTUGUESE_LANGUAGE_MARKER_RE.search(text):
+        return "Portuguese"
+    folded = "".join(
+        character
+        for character in unicodedata.normalize("NFD", text.casefold())
+        if unicodedata.category(character) != "Mn"
+    )
+    if _PORTUGUESE_LANGUAGE_WORDS_RE.search(folded):
+        return "Portuguese"
+    if _SPANISH_LANGUAGE_MARKER_RE.search(text):
+        return "Spanish"
+    if _GERMAN_LANGUAGE_MARKER_RE.search(text):
+        return "German"
+    return ""
+
+
 def _dialogue_payload(value: Any) -> tuple[str, str]:
     """Return ``(language, words)`` from plain or nested H3 dialogue."""
 
     # Structured Director beats may carry a language hint separately from
-    # their plain spoken_text. Older saved beats still use the historical
-    # English default, while an inline [Language] prefix remains authoritative
-    # when present.
+    # their plain spoken_text. An inline [Language] prefix remains
+    # authoritative when present; a beat with no language anywhere is
+    # inferred from the words themselves instead of defaulting to English.
     text_value = _field(value, "spoken_text", value)
     text = _H3_DIALOGUE_TOKEN_RE.sub("", str(text_value or "")).strip()
-    language = _normalized_space(_field(value, "language", "")) or "English"
+    language = _normalized_space(_field(value, "language", ""))
     language_prefix = re.match(r"^\[([^\]]+)\]\s*(.*)$", text, re.DOTALL)
     if language_prefix:
         language = language_prefix.group(1).strip() or language
         text = language_prefix.group(2).strip()
+    if not language:
+        language = _infer_dialogue_language(text) or "English"
     if not text:
         raise H3DialogueContractError("MiniMax H3 dialogue contains an empty line.")
     return language, text
