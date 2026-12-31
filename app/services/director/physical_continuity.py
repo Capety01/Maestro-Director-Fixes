@@ -253,7 +253,15 @@ def physical_state_contract_instructions() -> str:
         "later ordered transition updates it. Do not paraphrase state values. A missing "
         "opening key may use operation='establish' only when the exact assigned source "
         "event explicitly establishes that actor-owned relation; this requires event "
-        "provenance and is not a way to infer an earlier state."
+        "provenance and is not a way to infer an earlier state.\n"
+        "- PRE-FINISH CHECKLIST (the validator rejects the whole plan on any miss): "
+        "(1) every fact in the preceding shot's closing appears verbatim in this "
+        "shot's opening, including offscreen actors; (2) every transition.from_value "
+        "equals the current value for that subject and predicate; (3) each closing "
+        "value equals the value produced by the final transition, with no new facts "
+        "introduced only in closing; (4) every source 'carries/supports/contact' verb "
+        "has its matching support/contact fact; (5) every prop operation assigned to "
+        "this shot appears in its video_prompt. Re-read the ledger before answering."
     )
 
 
@@ -399,18 +407,18 @@ def normalize_physical_state(value: Any) -> dict[str, Any] | None:
             raise ValueError(f"{location} has unsupported keys: {', '.join(sorted(extra))}")
         predicate = _normalize_predicate(raw.get("predicate"), location=location)
         operation_value = raw.get("operation")
-        if "operation" in raw and operation_value is None:
-            raise ValueError(f"{location}.operation must be 'establish' when provided")
+        # An explicit null operation/event_id means "not provided" (repair
+        # patches emit nulls for plain transitions); treat as absent.
         if operation_value is not None:
             if not isinstance(operation_value, str) or operation_value.strip().casefold() != "establish":
                 raise ValueError(f"{location}.operation must be 'establish' when provided")
             operation = "establish"
-            if "from_value" not in raw or raw.get("from_value") is not None:
-                raise ValueError(f"{location}.from_value must be null for establish")
+            # An establish has no prior value; a placeholder from_value from
+            # repair patches is meaningless and is dropped below.
             event_id = _clean_text(raw.get("event_id"), field="event_id", location=location)
         else:
             operation = None
-            if "event_id" in raw:
+            if raw.get("event_id") is not None:
                 raise ValueError(f"{location}.event_id requires operation='establish'")
             event_id = None
         transition: PhysicalTransition | _EstablishmentPhysicalTransition = {

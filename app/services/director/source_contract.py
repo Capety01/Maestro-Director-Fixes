@@ -142,6 +142,14 @@ _SOURCE_NONPROP_ANCHORS = {
     "threshold", "doorway", "entrance", "exit", "hallway", "road", "street",
     "idea", "thought", "suggestion", "gaze", "apology", "comfort", "resistance",
     "comparison",
+    # Abstract speech/retort nouns: ``delivering his counterattack``,
+    # ``offering a remark`` etc. are verbal acts, never handoffs. Without
+    # these the transfer family demands an unrenderable prop operation.
+    "counterattack", "retort", "rebuttal", "remark", "question", "joke",
+    "threat", "promise", "accusation", "insult", "complaint", "request",
+    "greeting", "farewell", "toast", "speech", "lecture", "sermon",
+    "gasp", "sigh", "groan", "laugh", "laughter", "nod", "nods", "shrug",
+    "gesture", "glance",
 }
 _SOURCE_SPOKEN_QUOTE_RE = re.compile(
     r"(?:\"[^\"\r\n]*\"|“[^”\r\n]*”|‘[^’\r\n]*’|'[^'\r\n]*')"
@@ -238,6 +246,19 @@ def _source_prop_action_anchors(text: str) -> list[tuple[str, str]]:
                 if marker not in {"to", "along", "around"} or not tail[:transfer_boundary.start()].strip():
                     # ``passes the gate`` or ``passes the guard`` usually
                     # describes travel. Require a stated handoff/distribution.
+                    continue
+            if family == "stow" and operation.startswith(("slide", "slid", "slip")):
+                # ``slides the letter across the desk`` is surface travel
+                # toward a recipient, not stowing. Only treat slide/slip as a
+                # stow operation when the object moves into/under/away from
+                # reach; a across/over/toward/along/past boundary means the
+                # paper simply travels across a surface.
+                early_boundary = _SOURCE_PROP_TARGET_BOUNDARY_RE.search(
+                    source[match.end():match.end() + 100]
+                )
+                if early_boundary and early_boundary.group(0).strip().casefold() in {
+                    "across", "over", "toward", "towards", "along", "past",
+                }:
                     continue
             if family == "transfer" and operation in {"hand", "hands"}:
                 prefix = source[max(0, match.start() - 24):match.start()]

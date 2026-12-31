@@ -2710,13 +2710,67 @@ def _h3_native_structure_issues(
 def _h3_planner_token_budget(target_duration: float) -> int:
     """Leave enough room for complete, self-contained H3 shot JSON."""
 
-    # Keep enough headroom for the 32K-context Director models' system prompt
-    # and (when enabled) their separate reasoning budget. H3's native plan is
-    # unusually verbose because each independently generated shot must repeat
-    # its complete world, cast, blocking, audio, and prompt context. The prior
-    # 200-token/second allowance hit its exact ceiling on a valid 90-second
-    # plan and left the final object half-written.
-    return min(23000, max(12288, int(math.ceil(target_duration * 240))))
+    # Keep enough headroom for the Director models' system prompt AND their
+    # reasoning pass. H3's native plan is unusually verbose because each
+    # independently generated shot must repeat its complete world, cast,
+    # blocking, audio, and prompt context. Remote thinking models (e.g. the
+    # STRATA server) reason by default and cannot be told to stop: observed
+    # 17-21K reasoning tokens BEFORE any JSON, which truncated the plan at
+    # the old caps (finish=length, trailing shots emitted empty). The 48000
+    # ceiling fits thinking + a full 15-shot plan on a 262K-context server
+    # without the multi-hour generation time a 131K cap would risk.
+    return min(48000, max(12288, int(math.ceil(target_duration * 400))))
+
+
+def _resolve_physical_state_subject_aliases(rows: list[dict]) -> None:
+    """Rewrite informal physical-state subject IDs onto declared cast IDs.
+
+    The planner occasionally writes ``helena`` where the cast declares
+    ``char_helena``. The strict sequence validator rejects that as an
+    unstable ID, but when exactly one declared character matches the
+    informal reference (case-insensitive, ignoring a ``char_`` prefix or
+    matching the final name segment), the intent is unambiguous and can be
+    canonicalized in place before validation.
+    """
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        subjects = row.get("subjects_on_screen")
+        if not isinstance(subjects, list):
+            continue
+        declared: dict[str, str] = {}
+        for subject in subjects:
+            if isinstance(subject, dict):
+                character_id = str(subject.get("character_id") or "").strip()
+                if character_id:
+                    declared.setdefault(character_id.casefold(), character_id)
+        if not declared:
+            continue
+        state = row.get("physical_state")
+        if not isinstance(state, dict):
+            continue
+        for endpoint in ("opening", "closing", "transitions"):
+            facts = state.get(endpoint)
+            if not isinstance(facts, list):
+                continue
+            for fact in facts:
+                if not isinstance(fact, dict):
+                    continue
+                subject_id = str(fact.get("subject_id") or "").strip()
+                if not subject_id:
+                    continue
+                folded = subject_id.casefold()
+                if folded in declared:
+                    continue
+                candidates = {
+                    character_id
+                    for key, character_id in declared.items()
+                    if key == folded
+                    or key.removeprefix("char_") == folded
+                    or key.rsplit("_", 1)[-1] == folded
+                }
+                if len(candidates) == 1:
+                    fact["subject_id"] = candidates.pop()
 
 
 def _h3_dialogue_events(items: list[dict]) -> list[dict]:
@@ -9890,7 +9944,7 @@ SCREENPLAY:
         fields = invalid_grounded_value_fields(rows)
         if not fields:
             return rows, 0
-        request_budget = max(0, min(2, int(request_budget)))
+        request_budget = max(0, min(4, int(request_budget)))
         issues = _h3_malformed_physical_state_issues(rows)
         for attempt in range(request_budget):
             system, user, schema = build_grounded_value_repair_request(
@@ -9926,12 +9980,17 @@ SCREENPLAY:
         planner_token_budget: int,
         request_budget: int,
     ) -> tuple[list[dict], int]:
+        # Informal subject references ("helena") must be canonicalized onto
+        # declared cast IDs ("char_helena") before the strict validator or
+        # the compact patch runs; otherwise an unambiguous name reference
+        # blocks every repair attempt.
+        _resolve_physical_state_subject_aliases(rows)
         """Repair only event ownership and typed state for the fixed shots.
 
         The compact repair API derives complete opening and closing ledgers by
         replaying event-keyed transitions. It preserves every other field in
         each row, including authored dialogue, prose, duration, cast and camera.
-        A planner invocation can spend at most two compact requests across all
+        A planner invocation can spend at most four compact requests across all
         entry points.
         """
         from ..contract_repair import (
@@ -9939,7 +9998,7 @@ SCREENPLAY:
             apply_compact_source_physical_patch,
         )
 
-        request_budget = max(0, min(2, int(request_budget)))
+        request_budget = max(0, min(4, int(request_budget)))
         if request_budget == 0:
             raise RuntimeError(
                 "MiniMax H3 could not repair the source/physical contract: "
@@ -9959,6 +10018,7 @@ SCREENPLAY:
                 temperature=0.3,
                 image_paths=[],
                 json_schema=patch_schema,
+                remote_json_schema=True,
             )
             try:
                 proposal = patches[0] if isinstance(patches, list) and len(patches) == 1 else patches
@@ -9971,6 +10031,7 @@ SCREENPLAY:
                     *["Unrepaired original-plan issue: " + issue for issue in issues],
                 ]
             else:
+                _resolve_physical_state_subject_aliases(repaired_rows)
                 patch_issues = source_contract_issues(
                     repaired_rows, source_contract, require_ids=True,
                 )
@@ -10230,6 +10291,15 @@ OUTPUT — one closed object per native shot:
             )
         else:
             pass2_system += "\n\n" + physical_state_contract_instructions()
+        pass2_system += (
+            "\nMOTION DIRECTION: write action_beats and video_prompt so people and "
+            "animals move with continuous, weighted motion — shifts of weight, "
+            "momentum and follow-through, breathing pauses, natural gait and "
+            "hand/face micro-movement. Avoid static posing, robotic stepping, or "
+            "frozen mid-action frames; every beat should show where the body came "
+            "from and where it is going. Scale motion intensity to mood (tragic "
+            "scenes: slower, heavier, more deliberate movement)."
+        )
         if source_contract["audio_policy"].get("generated_speech_allowed") is False:
             pass2_system += (
                 "\nSTRUCTURED SILENT COMPILATION: Maestro compiles the final native prompt "
@@ -10682,6 +10752,7 @@ SCREENPLAY:
             temperature=0.4,
             image_paths=image_paths,
             json_schema=schema,
+            remote_json_schema=True,
         )
         structure_issues = _h3_native_structure_issues(
             raw_shot_dicts,
@@ -10690,6 +10761,7 @@ SCREENPLAY:
             maximum_items=shot_count_high,
         )
         shot_dicts = _normalize_native_shots(raw_shot_dicts)
+        _resolve_physical_state_subject_aliases(shot_dicts)
         schedule = _apply_native_schedule(shot_dicts)
         # Presence of source_event_ids opts a plan into source ownership even
         # when this entry point did not require the field. Keep that opt-in
@@ -10702,7 +10774,7 @@ SCREENPLAY:
         if not structure_issues:
             shot_dicts, requests_used = self._repair_h3_grounded_state_values(
                 shot_dicts, story_description=story_description, screenplay=screenplay,
-                planner_token_budget=planner_token_budget, request_budget=2,
+                planner_token_budget=planner_token_budget, request_budget=4,
             )
             compact_source_physical_requests += requests_used
         semantic_issues = source_contract_issues(
@@ -10805,7 +10877,7 @@ description with the locked dialogue in video_prompt."""
                 repaired_raw, requests_used = self._repair_h3_source_physical_plan(
                     original_shot_dicts, source_contract, semantic_issues,
                     planner_token_budget=planner_token_budget,
-                    request_budget=2 - compact_source_physical_requests,
+                    request_budget=4 - compact_source_physical_requests,
                 )
                 compact_source_physical_requests += requests_used
             else:
@@ -10817,6 +10889,7 @@ description with the locked dialogue in video_prompt."""
                     temperature=0.3,
                     image_paths=image_paths,
                     json_schema=_configure_native_schema(repair_max_items),
+                    remote_json_schema=True,
                 )
             recovered_tail_fields = _complete_h3_truncated_tail(
                 repaired_raw,
@@ -10853,7 +10926,7 @@ description with the locked dialogue in video_prompt."""
             shot_dicts, requests_used = self._repair_h3_grounded_state_values(
                 shot_dicts, story_description=story_description, screenplay=screenplay,
                 planner_token_budget=planner_token_budget,
-                request_budget=2 - compact_source_physical_requests,
+                request_budget=4 - compact_source_physical_requests,
             )
             compact_source_physical_requests += requests_used
             malformed_state = _h3_malformed_physical_state_issues(shot_dicts)
@@ -11091,7 +11164,7 @@ description with the locked dialogue in video_prompt."""
         )
         semantic_issues.extend(validate_physical_state_sequence(shot_dicts))
         if (source_contract_active
-                and compact_source_physical_requests < 2
+                and compact_source_physical_requests < 4
                 and _h3_source_physical_patch_is_applicable(semantic_issues)):
             # A full-plan completeness/dialogue repair can return valid shots
             # while leaving the same event IDs or state omissions behind.
@@ -11100,7 +11173,7 @@ description with the locked dialogue in video_prompt."""
             shot_dicts, requests_used = self._repair_h3_source_physical_plan(
                 shot_dicts, source_contract, semantic_issues,
                 planner_token_budget=planner_token_budget,
-                request_budget=2 - compact_source_physical_requests,
+                request_budget=4 - compact_source_physical_requests,
             )
             compact_source_physical_requests += requests_used
             semantic_issues = source_contract_issues(
@@ -11432,6 +11505,7 @@ Go:"""
             thinking_budget=4096,
             image_paths=image_paths,
             json_schema=fallback_schema,
+            remote_json_schema=True,
         )
         if not uses_generated_images:
             _discard_unused_image_fields(shot_dicts)
