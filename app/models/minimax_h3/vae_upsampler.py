@@ -21,6 +21,19 @@ X2_VAE_LICENSE_FILE = "MiniMax-H3-X2-Detail-v1.LICENSE"
 X2_VAE_NOTICE_FILE = "MiniMax-H3-X2-Detail-v1.NOTICE"
 X2_VAE_SIZE = 2_834_844_787
 X2_VAE_SHA256 = "7ca1a1ad298e06e430da5c18bf721af4e0dcdf7f4ec7283391520bd0b6df7387"
+# The upstream X2 asset's original repository (speach1sdef178/MiniMax-H3-X2-Detail-VAE,
+# cited in UPSTREAM.md at revision af8c92d267c6849fec5032c35a65d5766737b338) serves the
+# same X2-Detail-v1 INT8 ConvRot checkpoint re-serialized with different header metadata:
+# 9,591 bytes smaller than the DeepBeepMeep repack above. Users who placed that original
+# copy by hand are equally valid, so verification accepts both pinned identities. The
+# size selects the expected digest, keeping the check fail-closed for truncated or
+# foreign files.
+X2_VAE_ORIGINAL_SIZE = 2_834_835_196
+X2_VAE_ORIGINAL_SHA256 = "58f6deaaf6db827e50d3828afd344a4fab2a3e10acfc0a7cf84090134bddb2fd"
+X2_VAE_ACCEPTED_IDENTITIES = (
+    (X2_VAE_SIZE, X2_VAE_SHA256),
+    (X2_VAE_ORIGINAL_SIZE, X2_VAE_ORIGINAL_SHA256),
+)
 
 
 def x2_vae_asset_candidates(
@@ -81,17 +94,28 @@ def resolve_x2_vae_checkpoint(
 
 
 def verify_x2_vae_checkpoint(filename: str) -> None:
-    """Fail closed when a cached x2 checkpoint is incomplete or not pinned."""
+    """Fail closed when a cached x2 checkpoint is incomplete or not pinned.
+
+    Accepts either authentic identity recorded in ``X2_VAE_ACCEPTED_IDENTITIES``:
+    the DeepBeepMeep repack or the original author's re-serialization. The byte
+    size selects the expected SHA-256, so a truncated or foreign file of the
+    wrong size still fails, and a right-size file with wrong bytes still fails.
+    """
 
     try:
         size = os.path.getsize(filename)
     except OSError as error:
         raise FileNotFoundError(f"MiniMax H3 x2 VAE checkpoint is unavailable: {filename}") from error
-    if size != X2_VAE_SIZE:
+    expected_by_size = {
+        accepted_size: accepted_sha
+        for accepted_size, accepted_sha in X2_VAE_ACCEPTED_IDENTITIES
+    }
+    if size not in expected_by_size:
         raise ValueError(
             "MiniMax H3 x2 VAE checkpoint has the wrong size "
-            f"({size:,} bytes; expected {X2_VAE_SIZE:,}). Re-download "
-            f"{X2_VAE_REPO}@{X2_VAE_REVISION}/{X2_VAE_FILE}."
+            f"({size:,} bytes; expected one of "
+            f"{', '.join(f'{known:,}' for known in sorted(expected_by_size))}). "
+            f"Re-download {X2_VAE_REPO}@{X2_VAE_REVISION}/{X2_VAE_FILE}."
         )
 
     digest = hashlib.sha256()
@@ -99,10 +123,10 @@ def verify_x2_vae_checkpoint(filename: str) -> None:
         for chunk in iter(lambda: checkpoint.read(8 * 1024 * 1024), b""):
             digest.update(chunk)
     actual = digest.hexdigest()
-    if actual != X2_VAE_SHA256:
+    if actual != expected_by_size[size]:
         raise ValueError(
             "MiniMax H3 x2 VAE checkpoint failed SHA-256 verification "
-            f"(got {actual}; expected {X2_VAE_SHA256}). Re-download "
+            f"(got {actual}; expected {expected_by_size[size]}). Re-download "
             f"{X2_VAE_REPO}@{X2_VAE_REVISION}/{X2_VAE_FILE}."
         )
 
