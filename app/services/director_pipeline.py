@@ -7615,6 +7615,50 @@ def _with_pipeline_diagnostics(function):
     return run
 
 
+def _planned_timeline_covers(planned_clips, clip_plans: list) -> bool:
+    """True when every clip plan has a dict timing entry available."""
+    if not isinstance(planned_clips, list) or len(planned_clips) < len(clip_plans):
+        return False
+    return all(isinstance(pc, dict) for pc in planned_clips[: len(clip_plans)])
+
+
+def _rebuild_planned_timeline(clip_plans: list, params: dict) -> list:
+    """Rebuild the per-clip timing timeline from prepared/resumed clip plans.
+
+    Prepared-revision re-runs ship the reviewed prompts but can omit the
+    timing timeline, and resumed prepared state can carry empty
+    ``planned_clip`` entries.  Downstream frame scheduling reads
+    ``planned_clips[i]`` per clip, so rebuild compact entries from each
+    plan's authored duration.  Seconds are the fps-agnostic ground truth;
+    ``duration_frames`` is derived from the run's fps so the H3 lattice
+    repair keeps the planned shot lengths instead of collapsing every
+    clip to the frame minimum.
+    """
+    try:
+        fps = float(params.get("fps") or 24)
+    except (TypeError, ValueError):
+        fps = 24.0
+    rebuilt = []
+    cursor = 0.0
+    for plan in clip_plans:
+        plan = plan if isinstance(plan, dict) else {}
+        try:
+            duration_sec = float(
+                plan.get("_director_duration_sec")
+                or plan.get("_director_authored_duration_sec")
+                or 0.0
+            )
+        except (TypeError, ValueError):
+            duration_sec = 0.0
+        entry = {"start": cursor, "duration_sec": duration_sec}
+        if duration_sec > 0:
+            entry["end"] = cursor + duration_sec
+            entry["duration_frames"] = max(round(duration_sec * fps), round(5 * fps))
+        rebuilt.append(entry)
+        cursor += duration_sec
+    return rebuilt
+
+
 @_with_pipeline_diagnostics
 def _run_pipeline(pid: str, resume: bool = False):
     """Main pipeline thread — runs the full Director flow.
@@ -7688,6 +7732,10 @@ def _run_pipeline(pid: str, resume: bool = False):
             # Reuse the planning that already succeeded before the crash.
             clip_plans = resume_plans
             planned_clips = p.get("_planned_clips") or []
+            if not _planned_timeline_covers(planned_clips, clip_plans):
+                # Resumed prepared state can carry empty planned_clip
+                # entries; rebuild the timing timeline from the plans.
+                planned_clips = _rebuild_planned_timeline(clip_plans, params)
             print(f"[Pipeline {pid}] Resume: reusing {len(clip_plans)} planned clips — skipping LLM planning + polish")
         elif prepared_plans:
             # Open & Edit and queued variants submit the exact reviewed prompts
@@ -7695,6 +7743,12 @@ def _run_pipeline(pid: str, resume: bool = False):
             # would defeat reproducibility and can reorder dialogue.
             clip_plans = prepared_plans
             planned_clips = prepared_timeline or params.get("planned_clips") or []
+            if not _planned_timeline_covers(planned_clips, clip_plans):
+                # The prepared-revision path can ship reviewed prompts
+                # without the timing timeline; rebuild it from each plan's
+                # authored duration so frame scheduling and indexing stay
+                # correct instead of collapsing every clip to the minimum.
+                planned_clips = _rebuild_planned_timeline(clip_plans, params)
             print(
                 f"[Pipeline {pid}] Prepared revision: reusing "
                 f"{len(clip_plans)} reviewed clip prompt(s)."
@@ -10349,7 +10403,10 @@ def _run_video_generation(pid: str, params: dict, clip_plans: list[dict],
                 prompt_modes=final_prompt_modes,
                 durations=[
                     float(planned_clips[i]["duration_sec"])
-                    if planned_clips[i].get("music_timing_version") == 1 else frames / fps
+                    if i < len(planned_clips)
+                    and planned_clips[i].get("music_timing_version") == 1
+                    and planned_clips[i].get("duration_sec") is not None
+                    else frames / fps
                     for i, frames in enumerate(per_clip_frames)
                 ],
                 reference_manifests=(
